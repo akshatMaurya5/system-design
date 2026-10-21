@@ -1,0 +1,425 @@
+# Building a Database on S3 — Deep Dissection
+
+> **Paper:** *Building a Database on S3*
+> **Authors:** Matthias Brantner, Daniela Florescu, David Graf, Donald Kossmann, Tim Kraska
+> **Venue:** ACM SIGMOD 2008 (experiments reflect AWS as of November 2007)
+> **One-liner:** Can Amazon S3 — an eventually consistent, pay-per-op object store — be used as the disk for a general-purpose database with small objects and frequent updates? The paper builds a shared-disk DB stack on S3 + SQS and shows that **scalability and availability can be preserved, atomicity and client-side consistency can be added, but isolation/serializability cannot be achieved without giving up the whole point of the architecture.**
+
+---
+
+## 1. Paper at a Glance
+
+| Question | Paper’s Answer |
+|---|---|
+| Can S3 store database pages? | Yes, but only if small records are **clustered into 100KB+ pages** |
+| Can commits be fast? | Yes, by writing **log records to SQS** instead of pages to S3 |
+| Can a B-tree be built on S3? | Yes, using **B-link trees** and URI pointers |
+| Can ACID be achieved? | **Atomicity + durability: yes.** **Isolation/strict consistency: no, not without killing scalability** |
+| What is the price? | **Eventual consistency**, higher latency (100ms–seconds), monetary cost per op |
+| Is it viable for OLTP? | **No.** Viable for Web 2.0 / interactive apps with tunable freshness |
+
+The paper is explicit about CAP: it chooses **availability + partition tolerance** and maximizes consistency **within that constraint**. It does not pretend to be a replacement for a traditional RDBMS.
+
+---
+
+## 2. AWS Primitives and Their Measured Properties
+
+### 2.1 S3
+
+| Property | Detail |
+|---|---|
+| Object size | 1 B – 5 GB |
+| Interface | `get(uri)`, `put(uri, bytes)`, `get-if-modified-since(uri, ts)` |
+| Metadata | Up to 4 KB per object, independently readable/writable |
+| Namespace | Buckets; prefix scans supported |
+| Consistency | **Eventual**; async replica propagation; last-write-wins; no ordering guarantee; persistence guaranteed |
+| Availability | Reads/writes never blocked by failures or other clients |
+
+**Measured latency (2007, fast Internet):**
+
+| Page size | Response time | Effective bandwidth |
+|---|---:|---:|
+| 10 KB | 0.147 s | low |
+| 100 KB | 0.452 s | 222 KB/s |
+| 1 MB | 3.87 s | 258 KB/s |
+
+**Implication:** small objects are catastrophic for throughput. Records must be **clustered into pages of ≥100 KB**, exactly like a disk-based DB clusters tuples into pages.
+
+**Cost (2007):**
+
+| Item | Price |
+|---|---:|
+| Storage | $0.15 / GB-month |
+| GET | $0.01 / 10,000 requests |
+| PUT | $0.01 / 1,000 requests |
+| Bandwidth | $0.10–0.18 / GB |
+
+The paper notes storage cost is in the same ballpark as raw disks; the danger is **per-request cost**. Every checkpoint PUT of a 100 KB page costs money.
+
+### 2.2 SQS
+
+| Property | Detail |
+|---|---|
+| Message size | 256 KB (REST), 8 KB (HTTP) |
+| Semantics | `receive` locks messages for a timeout; at-most-once processing within lock; best-effort FIFO |
+| Quirk | Returns only a subset — roughly **every tenth relevant message** in their tests |
+| Retention | Messages deleted after 15 days (paper assumes no loss, with workarounds omitted) |
+| Cost | $0.01 / 1,000 messages + bandwidth |
+
+**Measured round-trip times:**
+
+| Operation | Time |
+|---|---:|
+| send | 0.31 s |
+| receive | 0.16 s |
+| delete | 0.16 s |
+
+### 2.3 EC2
+
+- $0.10/hour per VM.
+- Traffic **from EC2 to S3/SQS is free** → computation should move to the data.
+- Not used in the experiments, but central to the long-term vision.
+
+---
+
+## 3. Architecture: S3 as a Shared Disk
+
+```mermaid
+flowchart TB
+    subgraph C1[Client 1]
+        A1[Application] --> R1[Record Manager]
+        R1 --> P1[Page Manager]
+    end
+    subgraph CN[Client N]
+        A2[Application] --> R2[Record Manager]
+        R2 --> P2[Page Manager]
+    end
+    P1 -->|get / put pages| S3[(S3 buckets<br/>pages as objects)]
+    P2 -->|get / put pages| S3
+    R1 -->|log records| SQS[(SQS<br/>PU / LOCK / ATOMIC queues)]
+    R2 --> SQS
+```
+
+Design invariants:
+
+1. **Clients are stateless.** They may cache, but a crash loses only that client’s work.
+2. **No locks are held across client failures.** Locks are SQS tokens with timeouts.
+3. **No client ever blocks another.** Reads and writes always return.
+4. **Unit of transfer is a page**, not a record.
+5. **Write set of a transaction must fit in client memory.**
+
+The price: **eventual consistency** and **no SQL-style isolation**.
+
+---
+
+## 4. Data Model and Lower Layers
+
+### 4.1 Record Manager
+
+- A **collection** = an S3 bucket.
+- A **record** = key + payload, must fit in a page.
+- Collection is an **index-organized table**: records live in B-tree leaves.
+- Keys are application-defined, unique (UUID generated client-side), and **immutable** — changing a key means delete + re-create.
+- API: `Create`, `Read`, `Update`, `Delete`, `Scan`, plus `Commit`/`Abort` delegated to the page manager.
+
+### 4.2 Page Manager
+
+- Buffer pool with **TTL**; stale unmodified pages refreshed via `get-if-modified-since`.
+- `Commit`: flush write set to S3 via the commit protocol.
+- `Abort`: discard modified/new pages locally; no S3 interaction.
+- Pages persist in cache across transactions; only abort evicts dirty pages.
+
+### 4.3 B-Tree on S3
+
+```mermaid
+flowchart TB
+    Root[Root page<br/>URI stable] --> I1[Internal node<br/>key → URI]
+    I1 --> L1[Leaf page<br/>primary: key,payload]
+    I1 --> L2[Leaf page]
+    L1 -. right sibling .-> L2
+    L2 -. right sibling .-> L3[Leaf page]
+```
+
+- Nodes are S3 pages; entries are `(key, URI)` for internal nodes.
+- Primary leaves hold `(key, payload)`.
+- Secondary leaves hold `(search key, record key)` → probe secondary, then primary.
+- Uses **B-link trees** with right-sibling pointers instead of lock coupling → readers not blocked by splits.
+- Root URI is stable; root may be empty but is never deleted.
+
+### 4.4 Logging
+
+Redo records, all idempotent:
+
+| Record | Associated with | Content |
+|---|---|---|
+| `(insert, key, payload)` | B-tree or secondary index | new record / index entry |
+| `(delete, key)` | B-tree or secondary index | deletion |
+| `(update, key, afterimage)` | data page (primary leaf) | new record state |
+
+- Secondary index changes are modeled as delete + insert.
+- Only redo in the main protocols; undo is sketched for the isolation discussion.
+- Simple records can produce **indeterminism** if multiple updates to the same key are applied in a different order; fixed by the monotonic-writes logging in §5.2.
+
+### 4.5 Security
+
+- Bucket/object ACLs are coarse; no SQL-view-like fine-grained authorization.
+- Pages can be **encrypted client-side**; different keys per page set. Clients need not trust the provider.
+- A **curator** pattern is possible via SQS: updates become visible only after approval.
+
+---
+
+## 5. Commit Protocol: Log First, Checkpoint Later
+
+### 5.1 The two-step idea
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant AQ as ATOMIC queue
+    participant PQ as PU queue
+    participant S as S3
+    C->>AQ: log records + commit(id) (atomicity mode)
+    C->>PQ: log records
+    Note over C: commit returns after enqueueing
+    PQ->>S: checkpoint (async, LOCK token)
+    S-->>PQ: put page
+    PQ->>PQ: delete applied log records
+```
+
+- **Step 1 — Commit:** send log records to **PU (Pending Update) queues** in SQS. Returns in ~SQS latency, independent of page writes.
+- **Step 2 — Checkpoint:** asynchronously apply log records to S3 pages.
+- Checkpointing never blocks the end user.
+- Crash during commit: resend; idempotent redo makes double-apply safe.
+
+**PU queue layout:**
+
+| Queue | Granularity | Records |
+|---|---|---|
+| Per B-tree | primary/secondary tree | insert, delete |
+| Per data page | primary leaf | update |
+
+Why per-page queues? To allow **concurrent checkpoints** by multiple clients.
+
+### 5.2 Checkpoint protocol
+
+```mermaid
+flowchart TD
+    L[Receive token from LOCK queue<br/>timeout ~1–2s] --> R[Refresh page from S3<br/>get-if-modified]
+    R --> Q[Receive ≤256 log records from PU queue]
+    Q --> AP[Apply records locally]
+    AP --> T{Within token timeout?}
+    T -->|yes| PUT[Put page to S3]
+    PUT --> DEL[Delete applied records from PU queue]
+    T -->|no| ABORT[Abort; records remain for next checkpoint]
+```
+
+- **LOCK queue** holds exactly one token → mutual exclusion between checkpointers.
+- If a checkpointer dies, the token reappears after timeout.
+- Failure before PUT: no harm. Failure after PUT before DELETE: records applied twice, but idempotent.
+
+**B-tree checkpoint** is similar but navigates multiple nodes, sorts records by key, refreshes affected leaves, applies, and may split/delete nodes using B-link techniques.
+
+### 5.3 Checkpoint strategies
+
+Who checkpoints?
+
+| Strategy | Pros | Cons |
+|---|---|---|
+| **Reader** | Opportunistic | A page read once and never updated may never be checkpointed |
+| **Writer** | Natural after commit | Same flaw |
+| **Watchdog** | No LOCK queues needed | Extra infra; wasteful polling |
+| **Owner** | Simple | Owner failure can stall propagation indefinitely |
+
+Paper chooses **writers primarily**, plus **readers probabilistically** if a page is stale beyond the checkpoint interval. This closes the “updated once, never read again” gap without dedicated infrastructure.
+
+**Checkpoint interval trade-off:**
+
+```mermaid
+flowchart LR
+    I[Longer interval] --> C[Lower cost]
+    I --> F[Staler data]
+    S[Shorter interval] --> C2[Higher cost]
+    S --> F2[Fresher data]
+```
+
+Typical values: **checkpoint interval 10–15 s**, **LOCK timeout 1–2 s**. Interval below ~10 s degenerates into checkpointing every update.
+
+**Cross-index inconsistency:** per-page/index independent checkpointing means a new record may appear in a secondary index before the primary, or `COUNT(*)` may differ by index. This is a phantom-like anomaly; fixing it requires serializability (§6.3), which the paper argues is incompatible with the architecture.
+
+---
+
+## 6. Transactional Properties
+
+### 6.1 Atomicity — achievable
+
+Add an **ATOMIC queue per client**:
+
+1. Send all log records (packed) + a final `commit(id)` record with a record count.
+2. Send records to PU queues; delete from ATOMIC after propagation.
+3. Delete the commit record last.
+
+On restart:
+
+- **Winners** = records whose `id` matches a commit record → propagate.
+- **Losers** = everything else → delete.
+
+This gives all-or-nothing visibility without blocking and without a global coordinator. Failures during recovery are harmless due to idempotency.
+
+### 6.2 Client-side consistency — achievable
+
+| Level | Implementation |
+|---|---|
+| **Monotonic reads** | Track highest commit timestamp per cached page; if S3 returns older, re-read |
+| **Monotonic writes** | Per-client, per-page counter; `(client id, counter)` stored in page header and log records; out-of-order records deferred to next checkpoint |
+| **Read-your-writes** | Follows from monotonic reads |
+| **Write-follows-read** | Automatic: writes are log records, not direct page overwrites; the “posting a response” problem cannot occur |
+
+### 6.3 Isolation — the hard limit
+
+```mermaid
+flowchart LR
+    E[Eventual consistency<br/>basic protocol] --> M[Monotonicity<br/>client-side guarantees]
+    M --> A[Atomicity<br/>ATOMIC queue]
+    A --> S[Snapshot Isolation<br/>needs global counter]
+    S --> B[BOCC / serializability<br/>needs single committer]
+    style S stroke-dasharray: 5 5
+    style B stroke-dasharray: 5 5
+```
+
+- **Snapshot Isolation:** time travel is easy; the killer is a **global transaction counter** — a bottleneck and single point of failure. Commit also needs strict 2PL on PU queues.
+- **BOCC:** even stronger; requires **only one transaction to commit at a time** — prohibitive with thousands of clients.
+- Therefore: **no serializability, no strict consistency** without sacrificing scalability/availability.
+
+This is the paper’s central honest admission. The highest level actually implemented and benchmarked is **Atomicity + Monotonicity**.
+
+---
+
+## 7. Experiments
+
+Workload: subset of **TPC-W** — complex customer transaction: fetch customer, search 6 products, order 3. Page size 100 KB, B-tree node 57 KB, client TTL 100 s, cache 5 MB, checkpoint interval 15 s unless varied. Single client (multi-client claimed similar, not shown).
+
+### 7.1 Variants
+
+| Variant | Commit behavior | Consistency |
+|---|---|---|
+| **Naive** | Write all dirty pages directly to S3 | Lost updates possible; below eventual consistency |
+| **Basic** | Log records to PU queues; async checkpoint | Eventual consistency |
+| **Monotonicity** | Basic + counters/timestamps | Client-side consistency |
+| **Atomicity** | Monotonicity + ATOMIC queue | Atomicity + client-side consistency |
+
+### 7.2 Running time per transaction
+
+| Variant | Avg (s) | Max (s) |
+|---|---:|---:|
+| Naive | 11.3 | 12.1 |
+| Basic | 4.0 | 5.9 |
+| Monotonicity | 4.0 | 6.8 |
+| Atomicity | 2.8 | 4.6 |
+
+**Counterintuitive result:** higher consistency is **faster**. Reason: Naive writes whole pages; the others write small log records to SQS and batch them, and Atomicity batches more aggressively. The absolute numbers are seconds because S3/SQS latency dominates — not OLTP territory.
+
+### 7.3 Cost per 1,000 transactions
+
+- Cost **increases** with consistency level: Atomicity is roughly **20× the Naive baseline** in the paper’s framing.
+- Dominated by **checkpoint PUTs** and ATOMIC-queue processing.
+- Text reports a bookstore transaction cost around **3 milli-dollars (~$3 per 1,000 transactions)** at moderate intervals.
+
+### 7.4 Varying checkpoint interval
+
+```mermaid
+flowchart LR
+    A[Interval < 10s] --> B[Checkpoint every update<br/>high cost]
+    B --> C[Interval 15–20s<br/>cost drops fast]
+    C --> D[Interval > 20s<br/>curve flattens]
+```
+
+- Interval below ~10 s is pointless: every update triggers a checkpoint.
+- Above ~10 s, cost falls quickly; flattens after ~20 s.
+- Transaction latency is **independent** of the interval because checkpoints are asynchronous.
+- The optimal interval depends on update skew and required freshness.
+
+---
+
+## 8. Pros and Cons
+
+### ✅ Pros
+
+1. **True scalability and availability**: clients never block; no locks held across failures.
+2. **Stateless clients**: crash loses only local work.
+3. **Durability and persistence offloaded** to S3.
+4. **Reuses textbook DB technology**: pages, buffer pool, B-link trees, redo logging, index-organized tables.
+5. **Atomicity is achievable** without a global coordinator.
+6. **Client-side consistency levels** (monotonic reads/writes, read-your-writes, write-follows-read) are implementable.
+7. **Cost is a tunable dial**: checkpoint interval + TTL trade freshness for dollars.
+8. **No infrastructure to operate** beyond AWS.
+9. **Security via client-side encryption**; provider need not be trusted.
+10. **Architectural blueprint**: log-then-materialize separation anticipates modern cloud DBs.
+
+### ⚠️ Cons
+
+1. **Latency floor ~100 ms per S3 op**; transactions take seconds — not OLTP.
+2. **Per-request monetary cost**; page-sized PUTs are expensive.
+3. **Eventual consistency**; unbounded propagation delay in theory.
+4. **No isolation/serializability**; last-write-wins on conflicting records; lost updates possible.
+5. **Cross-index inconsistency**; phantoms; `COUNT(*)` may vary by index.
+6. **Checkpointing complexity**: LOCK queues, token timeouts, per-page/PU queue mapping.
+7. **SQS quirks**: partial message returns, best-effort FIFO, 15-day retention, 256-message receive cap.
+8. **Simple redo records can produce indeterminism** unless monotonic-writes counters are added.
+9. **Coarse security**: no SQL-view-like authorization; curator pattern is a workaround.
+10. **Experiments are single-client**; multi-client claims are asserted, not shown.
+11. **Hot-spot updates are explicitly out of scope** — thousands of updates/sec to one object is not supported.
+12. **Reliance on last-write-wins** and spacing updates several seconds apart to exploit it.
+
+---
+
+## 9. Design Lessons and Critique
+
+### What the paper gets right
+
+- **Object stores are not disks.** The paper quantifies the gap: latency orders of magnitude higher, per-op cost, eventual consistency, no conditional writes (at the time).
+- **Separate commit from materialization.** Writing small redo records to a queue and materializing pages in the background is the key move. This is the S3-era analogue of WAL + checkpointing, and it directly anticipates log-structured cloud databases.
+- **Consistency is a dial, not a binary.** Freshness is paid for in dollars and checkpoint frequency.
+- **B-link trees + right pointers** avoid lock coupling — a sensible choice for a lock-free-read architecture.
+- **Atomicity without a coordinator** via per-client ATOMIC queues is elegant and practical.
+
+### Where it is weak or dated
+
+- **No conditional PUT/CAS.** Modern S3 has ETag preconditions and strong read-after-write consistency; the 2008 protocols had to work around last-write-wins.
+- **No isolation** means the system is not a general-purpose database in the ACID sense. The paper is candid, but the title (“Building a Database”) oversells what is delivered.
+- **Single-client benchmarks** leave the scalability claim empirically thin.
+- **Cost model** assumes page-sized PUTs; with 100 KB pages and frequent checkpoints, the bill adds up fast.
+- **SQS partial delivery** complicates checkpoint correctness; the paper assumes no message loss with omitted workarounds.
+- **Security** is coarse; encryption is a patch, not a full authorization model.
+
+### The deeper architectural insight
+
+The paper effectively proposes: **treat the object store as a durable, elastic log + page repository; put all intelligence in stateless clients; make consistency a configurable, priced property.** That is remarkably close to how modern cloud-native databases (Aurora’s log-as-the-database, serverless query engines over S3, lakehouse table formats) are structured — even though those systems later regained strong consistency using better primitives.
+
+---
+
+## 10. Contrast with MyRocks (the other paper)
+
+| Dimension | MyRocks (Facebook) | Database on S3 |
+|---|---|---|
+| Substrate | Local flash SSD | Remote object store (S3) + queue (SQS) |
+| Engine family | LSM-tree (RocksDB) inside MySQL | B-link tree pages on S3 + redo log in SQS |
+| Primary goal | Space + write amplification | Elastic scalability + availability |
+| Commit path | WAL + MemTable | Log records to SQS PU queues |
+| Background work | Compaction | Checkpointing |
+| Consistency | Full ACID via MySQL; Snapshot Isolation | Eventual + atomicity + client-side consistency; **no isolation** |
+| Latency | Microseconds–milliseconds | 100 ms–seconds |
+| Cost model | Hardware capacity | Per-request + bandwidth + storage |
+| Failure handling | WAL, compaction, replication | Idempotent redo, LOCK tokens, ATOMIC queues |
+| Trade-off accepted | Read amplification for write/space efficiency | Consistency/isolation for scalability/availability |
+
+Both papers separate **logical write** from **physical layout** and rely on **idempotent background rewriting**. The difference is the substrate: MyRocks can afford ACID because flash is local and fast; S3 cannot without a global coordinator that would defeat the architecture.
+
+---
+
+## 11. Verdict
+
+**Use this design when:** you need an elastic, pay-as-you-go, highly available store for Web 2.0/interactive workloads where eventual consistency and client-side guarantees suffice, and you can tolerate 100 ms–seconds latency and per-op cost.
+
+**Do not use it when:** you need OLTP latency, strict isolation, serializability, conflict-heavy updates, hot-spot writes, or predictable per-transaction cost.
+
+**Historical significance:** the paper is less a product blueprint than a **rigorous exploration of the design space** between object storage and database systems. Its core pattern — *commit small durable log records, materialize pages asynchronously, price consistency in dollars* — remains the right mental model for building data systems on elastic storage. Its honest conclusion — **you cannot have strict consistency, full availability, and Internet-scale scalability on S3 simultaneously** — is the CAP theorem made concrete, with a bill attached.
