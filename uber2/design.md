@@ -100,6 +100,8 @@ The API gateway handles authentication, rate limiting, routing, TLS termination,
 
 ![Driver location tracking and nearby search flow, including the real-time gateway, location service, Redis, Kafka, surge processing, route history, and trip tracking](image-1.png)
 
+
+
 ### 7.1 Location Ingestion
 
 1. A driver sends a GPS update approximately every 4 seconds over the real-time gateway.
@@ -139,18 +141,36 @@ Use H3, a hierarchical hexagonal spatial index, to group drivers into geographic
 - **Trip tracker:** Consume driver locations and push relevant updates to riders.
 - **Surge processing:** A Flink job can aggregate supply and demand by cell.
 
-## 8. Matching and Ride Lifecycle
+
+
+## 8. Requesting a Ride and Matching
+
+![Ride request-to-assignment flow: SQL outbox, Kafka, H3 driver search, ETA ranking, driver offer lock, and rider notification](image-4.png)
+
+### 8.1 Transactional Outbox Pattern
+
+The ride service must persist a ride request and publish an event for matching. Writing to SQL and Kafka as separate operations creates a dual-write failure: the ride could be committed without its event, or an event could be published for a ride that was not committed. The transactional outbox pattern records both the ride and the intent to publish its event in the same SQL transaction.
+
+1. In one transaction on the ride's city shard, insert the ride with status `requested` and an outbox row such as `RideRequested` containing the ride ID and event ID.
+2. Commit the transaction. A background outbox relay reads unpublished rows and publishes them to Kafka's `requested_rides` topic.
+3. After Kafka acknowledges the event, mark the outbox row as published. Retry failed publishes.
+4. Make consumers idempotent: if the relay publishes successfully but crashes before marking the row, it may publish that event again. Deduplicate using the event ID (or another stable event key).
+
+The outbox makes the database write and event intent atomic; it does not provide exactly-once delivery. A typical outbox row includes an event ID, aggregate/ride ID, event type, payload, creation time, and publication status or timestamp.
+
+### 8.2 Matching and Assignment Flow
 
 ![Final system design showing ride and location services, SQL and Redis storage, driver offer locks, and notifications](image-3.png)
 
-1. The rider requests a ride. The ride service stores the request in SQL before matching.
-2. The matching service searches nearby H3 cells in Redis for eligible drivers.
-3. The service offers the ride to one driver at a time. A Redis lock (for example, `SET ... NX PX 15s`) prevents concurrent offers from assigning the same driver to multiple rides during the offer window.
-4. The driver accepts or declines. On acceptance, persist the assignment and ride state in SQL; on decline or timeout, continue with another candidate.
-5. Notify the driver and rider, then deliver trip status and location updates as the ride progresses.
-6. Expire live location records when driver updates stop, and filter or remove stale sorted-set entries so stale drivers are excluded from matching.
+1. The rider submits `POST /v1/rides` with an `Idempotency-Key`. The ride service creates the request and `RideRequested` outbox row in the same SQL transaction.
+2. The outbox relay publishes the event to Kafka. The matching service consumes it and searches nearby H3 cells in Redis.
+3. Rank eligible drivers by road ETA.
+4. Reserve a driver for the offer window with a short-lived Redis lock, for example `SET offer:{driverId} {rideId} NX PX 15000`.
+5. Send the offer to the driver. If the driver declines or the offer expires, release or let the lock expire and try the next candidate.
+6. On acceptance, update the ride to `driver_assigned` and the driver to `busy` in one SQL transaction. Apply conditional state checks so concurrent requests or late responses cannot assign the driver to multiple active rides.
+7. Notify the rider of `DRIVER_ASSIGNED` over WebSocket or push notification. For reliable delivery, the assignment transaction can also write a `DriverAssigned` event to the outbox for notification delivery.
 
-The assignment operation must enforce the one-driver-to-one-active-ride invariant, including when requests race or a driver response arrives near the offer timeout.
+The SQL transaction is the durable source of truth for assignment; the Redis offer lock only coordinates the temporary offer window. Continue to filter or remove stale location sorted-set entries so offline drivers are excluded from matching.
 
 ## 9. Pricing
 
