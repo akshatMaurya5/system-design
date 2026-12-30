@@ -251,7 +251,7 @@ The `ad.clicks.late` topic is not used here.
 ## Data Model and Schema
 
 ```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 420, "nodeSpacing": 70, "rankSpacing": 90}}}%%
+%%{init: {"theme": "dark", "flowchart": {"wrappingWidth": 420, "nodeSpacing": 70, "rankSpacing": 90}}}%%
 flowchart LR
     Title["Data model: events, aggregates, raw archive, metadata, and state"]
 
